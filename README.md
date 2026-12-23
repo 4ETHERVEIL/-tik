@@ -65,4 +65,6 @@ chmod +x build.sh
 ./build.sh
 ```
 
-Hasil: `TTCleaner.apk` di folder project. Script memakai `targetSdk 29` agar APK bisa di-sideload tanpa `zipalign`; jika Anda memasang `zipalign`, targetSdk bisa dinaikkan ke 34 dan langkah zipalign di script akan otomatis aktif.
+Hasil: `TTCleaner.apk` di folder project.
+
+Script memakai `minSdk 24` dan `targetSdk 34`. `resources.arsc` disimpan tidak terkompresi dan dicek rata 4 byte; jika `zipalign` terpasang, script memakainya otomatis.

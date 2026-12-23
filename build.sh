@@ -26,8 +26,9 @@ mkdir -p "$OUT/gen" "$OUT/classes" "$OUT/dex"
 aapt2 compile --dir app/res -o "$OUT/res.zip"
 
 # 2) Link resource + manifest + assets -> APK dasar + R.java
-#    targetSdk 29 dipakai agar resources.arsc tidak wajib dizipalign untuk sideload.
-#    Jika punya zipalign, targetSdk bisa dinaikkan ke 34 dan jalankan zipalign sebelum signing.
+#    minSdk 24, targetSdk 34. Untuk targetSdk >= 30, resources.arsc harus STORED
+#    dan rata 4 byte; aapt2 sudah menyimpannya rata, dan build.sh mengeceknya
+#    di langkah 6 (pakai zipalign bila tersedia).
 aapt2 link \
   -o "$OUT/base.apk" \
   -I "$AJAR" \
@@ -36,7 +37,7 @@ aapt2 link \
   -A app/assets \
   --java "$OUT/gen" \
   --min-sdk-version 24 \
-  --target-sdk-version 29 \
+  --target-sdk-version 34 \
   --version-code 1 \
   --version-name 1.0 \
   --auto-add-overlay
@@ -71,6 +72,20 @@ if command -v zipalign >/dev/null 2>&1; then
   zipalign -f -p 4 "$OUT/base.apk" "$OUT/aligned.apk"
 else
   cp "$OUT/base.apk" "$OUT/aligned.apk"
+  # Pastikan resources.arsc tetap STORED dan rata 4 byte (syarat Android 11+).
+  python3 - "$OUT/aligned.apk" <<'PY'
+import struct, sys, zipfile
+apk = sys.argv[1]
+z = zipfile.ZipFile(apk)
+info = z.getinfo('resources.arsc')
+assert info.compress_type == zipfile.ZIP_STORED, 'resources.arsc harus STORED'
+with open(apk, 'rb') as f:
+    f.seek(info.header_offset)
+    h = struct.unpack('<IHHHHHIIIHH', f.read(30))
+    data_off = info.header_offset + 30 + h[-2] + h[-1]
+assert data_off % 4 == 0, 'resources.arsc tidak rata 4 byte (offset %d)' % data_off
+print('Alignment OK: resources.arsc STORED @ offset %d (mod 4 = 0)' % data_off)
+PY
 fi
 
 # 7) Signing + verifikasi
