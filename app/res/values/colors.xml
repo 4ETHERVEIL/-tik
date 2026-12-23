@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="bg">#0B0B10</color>
+    <color name="surface">#14141C</color>
+    <color name="surface2">#1C1C27</color>
+    <color name="surface3">#1B1B26</color>
+    <color name="stroke">#2A2A3A</color>
+    <color name="stroke_light">#3A3A4D</color>
+    <color name="white">#FFFFFF</color>
+    <color name="text">#FFFFFF</color>
+    <color name="text_muted">#A0A0B4</color>
+    <color name="text_dim">#76768A</color>
+    <color name="pink">#FE2C55</color>
+    <color name="pink_soft">#33FE2C55</color>
+    <color name="cyan">#25F4EE</color>
+    <color name="cyan_soft">#3325F4EE</color>
+    <color name="green">#34D399</color>
+    <color name="green_soft">#2234D399</color>
+    <color name="amber">#FBBF24</color>
+    <color name="amber_soft">#33FBBF24</color>
+    <color name="danger">#F87171</color>
+    <color name="danger_soft">#33F87171</color>
+    <color name="stop_bg">#2A1218</color>
+    <color name="stop_stroke">#7F1D1D</color>
+</resources>

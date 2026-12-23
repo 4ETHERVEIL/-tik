@@ -1,0 +1,15 @@
+# Toolchain / build output
+sdk/
+build/
+keystore/
+*.apk
+*.idsig
+*.jks
+*.keystore
+
+# Local / editor
+.idea/
+.gradle/
+local.properties
+*.iml
+.DS_Store
