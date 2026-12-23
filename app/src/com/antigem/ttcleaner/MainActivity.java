@@ -34,6 +34,7 @@ import org.json.JSONTokener;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.Locale;
 import java.util.Random;
 
 /**
@@ -53,6 +54,7 @@ public class MainActivity extends Activity {
     private static final String HOME_URL = "https://www.tiktok.com/";
     private static final String SEARCH_VERIFY_URL = "https://www.tiktok.com/search/video?q=tiktok";
     private static final long WATCHDOG_TIMEOUT_MS = 90_000L;
+    private static final long COUNT_WATCHDOG_TIMEOUT_MS = 70_000L;
 
     private WebView webView;
     private ProgressBar webProgress;
@@ -67,6 +69,10 @@ public class MainActivity extends Activity {
     private View menuPanel;
     private View cardLikes;
     private View cardReposts;
+    private TextView countSummary;
+    private TextView btnRefreshCounts;
+    private TextView likesCount;
+    private TextView repostsCount;
 
     private View runPanel;
     private TextView runTitle;
@@ -107,7 +113,93 @@ public class MainActivity extends Activity {
     private long lastRunEventAt = 0L;
     private int statRemovedVal = 0;
     private int statFailedVal = 0;
+    private int statUnverifiedVal = 0;
+    private boolean statRemainTruncated = false;
     private String statRemainVal = "–";
+
+    // Deteksi jumlah Suka / Repost (read-only).
+    private static class ModeCount {
+        boolean known = false;
+        boolean loading = false;
+        boolean truncated = false;
+        boolean safety = false;
+        int count = 0;
+        String error = "";
+
+        void reset() {
+            known = false;
+            loading = false;
+            truncated = false;
+            safety = false;
+            count = 0;
+            error = "";
+        }
+
+        void startLoading() {
+            known = false;
+            loading = true;
+            truncated = false;
+            safety = false;
+            count = 0;
+            error = "";
+        }
+
+        void setProgress(int c) {
+            loading = true;
+            known = false;
+            count = Math.max(0, c);
+            error = "";
+        }
+
+        void setResult(int c, boolean trunc) {
+            loading = false;
+            known = true;
+            safety = false;
+            count = Math.max(0, c);
+            truncated = trunc;
+            error = "";
+        }
+
+        void setError(String msg, boolean isSafety) {
+            loading = false;
+            known = false;
+            truncated = false;
+            count = 0;
+            safety = isSafety;
+            error = msg == null ? "" : msg;
+        }
+    }
+
+    private final ModeCount likesCountState = new ModeCount();
+    private final ModeCount repostsCountState = new ModeCount();
+    private boolean counting = false;
+    private String countToken = "";
+    private long lastCountEventAt = 0L;
+    private boolean sessionRefreshDone = false;
+    private boolean pendingVerifyRefresh = false;
+
+    private final Runnable autoCountRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (destroyed || !loggedIn || verifyingMode || running || counting) return;
+            requestCounts(false);
+        }
+    };
+
+    private final Runnable countWatchdog = new Runnable() {
+        @Override
+        public void run() {
+            if (destroyed || !counting) return;
+            if (SystemClock.uptimeMillis() - lastCountEventAt > COUNT_WATCHDOG_TIMEOUT_MS) {
+                cancelCountingInternal();
+                likesCountState.setError("Waktu deteksi jumlah habis.", false);
+                repostsCountState.setError("Waktu deteksi jumlah habis.", false);
+                updateCountUi();
+                return;
+            }
+            handler.postDelayed(this, 5000);
+        }
+    };
 
     private final Runnable sessionPoll = new Runnable() {
         @Override
@@ -124,6 +216,8 @@ public class MainActivity extends Activity {
             if (destroyed || !running) return;
             if (SystemClock.uptimeMillis() - lastRunEventAt > WATCHDOG_TIMEOUT_MS) {
                 resetRunningState();
+                markRunModeCountUnknown();
+                updateCountUi();
                 String statsText = "Berhasil " + statRemovedVal + "  •  Gagal " + statFailedVal;
                 showResultPanel(
                         "Proses Terhenti",
@@ -150,6 +244,7 @@ public class MainActivity extends Activity {
         sessionProbeJs = readAsset("session_probe.js");
         setupListeners();
         setupWebView();
+        updateCountUi();
 
         startSessionPolling(2500);
     }
@@ -168,6 +263,10 @@ public class MainActivity extends Activity {
         menuPanel = findViewById(R.id.menuPanel);
         cardLikes = findViewById(R.id.cardLikes);
         cardReposts = findViewById(R.id.cardReposts);
+        countSummary = findViewById(R.id.countSummary);
+        btnRefreshCounts = findViewById(R.id.btnRefreshCounts);
+        likesCount = findViewById(R.id.likesCount);
+        repostsCount = findViewById(R.id.repostsCount);
 
         runPanel = findViewById(R.id.runPanel);
         runTitle = findViewById(R.id.runTitle);
@@ -202,6 +301,14 @@ public class MainActivity extends Activity {
             }
         });
 
+        btnRefreshCounts.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (running || !loggedIn) return;
+                requestCounts(true);
+            }
+        });
+
         btnStop.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -216,6 +323,10 @@ public class MainActivity extends Activity {
                 resultPanel.setVisibility(View.GONE);
                 runPanel.setVisibility(View.GONE);
                 menuPanel.setVisibility(View.VISIBLE);
+                updateCountUi();
+                if (!counting && (!likesCountState.known || !repostsCountState.known)) {
+                    scheduleAutoCount(250);
+                }
             }
         });
 
@@ -318,6 +429,12 @@ public class MainActivity extends Activity {
             public void onPageStarted(WebView view, String url, Bitmap favicon) {
                 if (destroyed) return;
                 webProgress.setVisibility(View.VISIBLE);
+                if (counting) {
+                    cancelCountingInternal();
+                    likesCountState.reset();
+                    repostsCountState.reset();
+                    updateCountUi();
+                }
                 if (running) {
                     handleNavigationInterrupt();
                 }
@@ -329,6 +446,13 @@ public class MainActivity extends Activity {
                 webProgress.setVisibility(View.GONE);
                 if (loggedIn) {
                     silencePage();
+                    sessionDot.setTextColor(getColor(R.color.green));
+                    if (!verifyingMode) {
+                        loginStatus.setText("Login terdeteksi.");
+                    }
+                    if (menuPanel.getVisibility() == View.VISIBLE) {
+                        scheduleAutoCount(650);
+                    }
                 } else {
                     handler.removeCallbacks(sessionPoll);
                     handler.postDelayed(sessionPoll, 350);
@@ -395,17 +519,29 @@ public class MainActivity extends Activity {
             JSONObject o = new JSONObject(payload == null ? "{}" : payload);
             boolean ok = o.optBoolean("ok", false);
             String secUid = o.optString("secUid", "");
+            String source = o.optString("source", "");
 
             if (ok && !secUid.isEmpty()) {
                 accountSecUid = secUid;
                 String uname = o.optString("username", "");
                 if (!uname.isEmpty()) accountUsername = uname;
-                String csrf = o.optString("csrfToken", "");
-                if (!csrf.isEmpty()) accountCsrf = csrf;
+                if ("context".equals(source)) sessionRefreshDone = true;
+                String csrfFromCookie = readCsrfFromCookies();
+                if (!csrfFromCookie.isEmpty()) accountCsrf = csrfFromCookie;
+                else {
+                    String csrf = o.optString("csrfToken", "");
+                    if (!csrf.isEmpty()) accountCsrf = csrf;
+                }
 
                 if (verifyingMode) {
                     // Jangan langsung kembali ke menu; beri kesempatan pengguna menyelesaikan verifikasi.
                     verifySessionOk = true;
+                    if ("context".equals(source)) {
+                        sessionRefreshDone = true;
+                        pendingVerifyRefresh = false;
+                    } else if (!sessionRefreshDone) {
+                        pendingVerifyRefresh = true;
+                    }
                     sessionDot.setTextColor(getColor(R.color.green));
                     loginStatus.setText("Sesi TikTok terdeteksi. Selesaikan verifikasi di halaman TikTok, lalu tekan \"Kembali ke Menu\".");
                     return;
@@ -417,7 +553,13 @@ public class MainActivity extends Activity {
                     btnReload.setText("Muat ulang");
                     sessionDot.setTextColor(getColor(R.color.green));
                     loginStatus.setText("Login terdeteksi.");
+                    // Login SPA bisa membuat hydration belum memuat user; segarkan homepage sekali
+                    // agar ctx halaman + cookie segar, lalu deteksi jumlah dijalankan ulang.
+                    boolean needRefresh = "account_info".equals(source) && !sessionRefreshDone;
                     showDashboard();
+                    if (needRefresh) {
+                        refreshHomeNow();
+                    }
                     Toast.makeText(this, "Login berhasil. Fitur terbuka.", Toast.LENGTH_SHORT).show();
                 } else {
                     updateAccountLabel();
@@ -443,7 +585,9 @@ public class MainActivity extends Activity {
         resultPanel.setVisibility(View.GONE);
         btnOpenTikTok.setVisibility(View.GONE);
         updateAccountLabel();
+        updateCountUi();
         silencePage();
+        scheduleAutoCount(800);
     }
 
     private void hideDashboard() {
@@ -464,12 +608,19 @@ public class MainActivity extends Activity {
     }
 
     private void doLogout() {
+        cancelCountingInternal();
+        handler.removeCallbacks(autoCountRunnable);
         loggedIn = false;
         verifyingMode = false;
         verifySessionOk = false;
+        sessionRefreshDone = false;
+        pendingVerifyRefresh = false;
         accountSecUid = "";
         accountUsername = "";
         accountCsrf = "";
+        likesCountState.reset();
+        repostsCountState.reset();
+        updateCountUi();
         stopSessionPolling();
         hideDashboard();
 
@@ -502,7 +653,17 @@ public class MainActivity extends Activity {
         if (!loggedIn || running) return;
         boolean isLikes = "likes".equals(mode);
         String title = isLikes ? "Hapus semua Suka?" : "Hapus semua Repost?";
-        String msg = (isLikes
+        ModeCount mc = isLikes ? likesCountState : repostsCountState;
+        String countLine;
+        if (mc.known) {
+            countLine = "Terdeteksi: " + formatCount(mc.count) + (mc.truncated ? "+" : "") +
+                    " item di tab " + (isLikes ? "Suka" : "Repost") + ".";
+        } else if (mc.loading) {
+            countLine = "Jumlah item masih dihitung. Kamu tetap bisa melanjutkan; aplikasi akan membaca daftar terbaru.";
+        } else {
+            countLine = "Jumlah item belum terdeteksi. Kamu tetap bisa melanjutkan; aplikasi akan membaca daftar terbaru.";
+        }
+        String msg = countLine + "\n\n" + (isLikes
                 ? "Aplikasi akan melepas suka dari SEMUA video di tab Suka secara otomatis."
                 : "Aplikasi akan menghapus SEMUA postingan ulang di tab Repost secara otomatis.")
                 + "\n\nTindakan ini tidak bisa dibatalkan. Proses berjalan bertahap dengan jeda keamanan dan bisa dihentikan kapan saja. Lanjutkan?";
@@ -527,13 +688,19 @@ public class MainActivity extends Activity {
             return;
         }
 
+        cancelCountingInternal();
+        handler.removeCallbacks(autoCountRunnable);
         runMode = mode;
         runToken = "run-" + System.currentTimeMillis() + "-" + Integer.toHexString(random.nextInt(0xFFFFFF));
         statRemovedVal = 0;
         statFailedVal = 0;
+        statUnverifiedVal = 0;
+        statRemainTruncated = false;
         statRemainVal = "–";
         running = true;
         lastRunEventAt = SystemClock.uptimeMillis();
+        markRunModeCountUnknown();
+        updateCountUi();
 
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
 
@@ -550,7 +717,8 @@ public class MainActivity extends Activity {
 
         final String token = runToken;
         final String safeMode = mode;
-        String startExpr = "(function(){try{return JSON.stringify(window.__TTCleaner.start('" + token + "','" + safeMode + "'));}catch(e){return JSON.stringify({ok:false,error:String(e)});}})();";
+        String optsJson = buildJsOpts();
+        String startExpr = "(function(){try{return JSON.stringify(window.__TTCleaner.start('" + token + "','" + safeMode + "', " + optsJson + "));}catch(e){return JSON.stringify({ok:false,error:String(e)});}})();";
         String script = jsLibrary + "\n;" + startExpr;
 
         handler.removeCallbacks(watchdog);
@@ -583,6 +751,8 @@ public class MainActivity extends Activity {
     private void failRunStart(String message) {
         if (!running) return;
         resetRunningState();
+        markRunModeCountUnknown();
+        updateCountUi();
         String statsText = "Berhasil 0  •  Gagal 0";
         showResultPanel("Gagal Memulai", message, "!", R.drawable.bg_circle_red, R.color.danger, statsText, true);
     }
@@ -627,14 +797,17 @@ public class MainActivity extends Activity {
     private void finishRunUi(boolean stopped, boolean error, JSONObject err, int remaining) {
         if (!running) return;
         resetRunningState();
+        markRunModeCountUnknown();
+        updateCountUi();
 
         if (remaining >= 0) {
-            statRemainVal = String.valueOf(remaining);
+            statRemainVal = String.valueOf(remaining) + (statRemainTruncated ? "+" : "");
         }
         updateStatsUi();
 
         String statsText = "Berhasil " + statRemovedVal + "  •  Gagal " + statFailedVal +
-                (remaining >= 0 ? "  •  Sisa " + remaining : "");
+                (remaining >= 0 ? "  •  Sisa " + remaining + (statRemainTruncated ? "+" : "") : "") +
+                (statUnverifiedVal > 0 ? "  •  Belum diverifikasi " + statUnverifiedVal : "");
 
         if (error) {
             String msg = err != null ? err.optString("message", "Terjadi kesalahan.") : "Terjadi kesalahan.";
@@ -655,17 +828,22 @@ public class MainActivity extends Activity {
             return;
         }
 
+        // Setelah proses selesai/dihentikan, jumlah item di tab berubah: deteksi ulang di belakang layar.
+        if (loggedIn) {
+            scheduleAutoCount(900);
+        }
+
         if (stopped) {
             showResultPanel(
                     "Dihentikan",
-                    "Proses dihentikan. Item yang sudah terhapus tetap terhapus.",
+                    "Proses dihentikan. Item yang sudah terverifikasi terhapus tercatat di Berhasil; item yang belum diverifikasi belum dipastikan.",
                     "■",
                     R.drawable.bg_circle_amber,
                     R.color.amber,
                     statsText,
                     false
             );
-        } else if (statRemovedVal == 0 && statFailedVal == 0 && remaining <= 0) {
+        } else if (statRemovedVal == 0 && statFailedVal == 0 && statUnverifiedVal == 0 && remaining <= 0) {
             showResultPanel(
                     "Tidak Ada Item",
                     "Tidak ada item pada kategori ini yang perlu dihapus.",
@@ -675,7 +853,7 @@ public class MainActivity extends Activity {
                     statsText,
                     false
             );
-        } else if (statFailedVal > 0 || remaining > 0) {
+        } else if (statFailedVal > 0 || statUnverifiedVal > 0 || remaining > 0) {
             showResultPanel(
                     "Selesai Sebagian",
                     "Proses selesai, tetapi masih ada item yang belum terhapus (gagal atau tersisa). Kamu bisa mencoba lagi beberapa saat lagi.",
@@ -714,7 +892,14 @@ public class MainActivity extends Activity {
     private void handleNavigationInterrupt() {
         if (!running) return;
         resetRunningState();
-        String statsText = "Berhasil " + statRemovedVal + "  •  Gagal " + statFailedVal;
+        cancelCountingInternal();
+        handler.removeCallbacks(autoCountRunnable);
+        likesCountState.reset();
+        repostsCountState.reset();
+        markRunModeCountUnknown();
+        updateCountUi();
+        String statsText = "Berhasil " + statRemovedVal + "  •  Gagal " + statFailedVal +
+                (statUnverifiedVal > 0 ? "  •  Belum diverifikasi " + statUnverifiedVal : "");
         showResultPanel(
                 "Halaman Berpindah",
                 "Proses terhenti karena halaman TikTok berpindah atau memuat ulang. Buka TikTok, pastikan masih login, lalu coba lagi.",
@@ -727,8 +912,14 @@ public class MainActivity extends Activity {
     }
 
     private void enterVerifyingMode() {
+        cancelCountingInternal();
+        handler.removeCallbacks(autoCountRunnable);
+        likesCountState.reset();
+        repostsCountState.reset();
+        updateCountUi();
         verifyingMode = true;
         verifySessionOk = false;
+        pendingVerifyRefresh = false;
         loggedIn = false;
         stopSessionPolling();
         hideDashboard();
@@ -748,7 +939,12 @@ public class MainActivity extends Activity {
         btnReload.setText("Muat ulang");
         sessionDot.setTextColor(getColor(R.color.green));
         loginStatus.setText("Login terdeteksi.");
+        boolean needRefresh = pendingVerifyRefresh && !sessionRefreshDone;
+        pendingVerifyRefresh = false;
         showDashboard();
+        if (needRefresh) {
+            refreshHomeNow();
+        }
     }
 
     private boolean isTrustedBridgeOrigin() {
@@ -775,6 +971,13 @@ public class MainActivity extends Activity {
             return;
         }
 
+        if (token != null && !token.isEmpty() && token.equals(countToken)
+                && type != null && type.startsWith("count_")) {
+            lastCountEventAt = SystemClock.uptimeMillis();
+            handleCountEvent(type, payload);
+            return;
+        }
+
         if (!running || token == null || !token.equals(runToken)) return;
         lastRunEventAt = SystemClock.uptimeMillis();
 
@@ -795,17 +998,243 @@ public class MainActivity extends Activity {
             } else if ("finish".equals(type)) {
                 statRemovedVal = o.optInt("removed", statRemovedVal);
                 statFailedVal = o.optInt("failed", statFailedVal);
+                statUnverifiedVal = o.optInt("unverified", 0);
+                statRemainTruncated = o.optBoolean("remainingTruncated", false);
                 int remaining = o.optInt("remaining", -1);
                 boolean stopped = o.optBoolean("stopped", false);
                 finishRunUi(stopped, false, null, remaining);
             } else if ("error".equals(type)) {
                 statRemovedVal = o.optInt("removed", statRemovedVal);
                 statFailedVal = o.optInt("failed", statFailedVal);
+                statUnverifiedVal = o.optInt("unverified", 0);
                 finishRunUi(false, true, o, -1);
             }
         } catch (Exception e) {
             Log.w(TAG, "Payload bridge tidak valid: " + payload, e);
         }
+    }
+
+    // ===== Deteksi jumlah Suka / Repost + helper sesi =====
+
+    private void handleCountEvent(String type, String payload) {
+        try {
+            JSONObject o = new JSONObject(payload == null ? "{}" : payload);
+            String mode = o.optString("mode", "");
+            ModeCount st = "likes".equals(mode) ? likesCountState
+                    : ("reposts".equals(mode) ? repostsCountState : null);
+
+            if ("count_start".equals(type)) {
+                if (st != null) st.startLoading();
+                updateCountUi();
+            } else if ("count_progress".equals(type)) {
+                if (st != null) st.setProgress(o.optInt("count", st.count));
+                updateCountUi();
+            } else if ("count_result".equals(type)) {
+                if (st != null) st.setResult(o.optInt("count", 0), o.optBoolean("truncated", false));
+                updateCountUi();
+            } else if ("count_fail".equals(type)) {
+                if (st != null) st.setError(o.optString("message", "Gagal menghitung jumlah."), o.optBoolean("safety", false));
+                updateCountUi();
+            } else if ("count_finished".equals(type)) {
+                finishCountingUi();
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "Payload count tidak valid: " + payload, e);
+        }
+    }
+
+    private void finishCountingUi() {
+        handler.removeCallbacks(countWatchdog);
+        counting = false;
+        countToken = "";
+        updateCountUi();
+    }
+
+    private void failCountStart(String message) {
+        handler.removeCallbacks(countWatchdog);
+        counting = false;
+        countToken = "";
+        likesCountState.setError(message, false);
+        repostsCountState.setError(message, false);
+        updateCountUi();
+    }
+
+    private void cancelCountingInternal() {
+        handler.removeCallbacks(countWatchdog);
+        boolean wasCounting = counting;
+        counting = false;
+        countToken = "";
+        if (wasCounting && !destroyed && webView != null) {
+            webView.evaluateJavascript(
+                    "(function(){try{if(window.__TTCleaner){window.__TTCleaner.cancelCount();}return 'ok';}catch(e){return 'err';}})();",
+                    null
+            );
+        }
+    }
+
+    private void scheduleAutoCount(long delayMs) {
+        handler.removeCallbacks(autoCountRunnable);
+        if (destroyed || !loggedIn || verifyingMode || running) return;
+        handler.postDelayed(autoCountRunnable, delayMs);
+    }
+
+    private void requestCounts(boolean force) {
+        if (destroyed || !loggedIn || running || verifyingMode) return;
+        if (jsLibrary == null || jsLibrary.isEmpty()) return;
+        if (counting) {
+            if (!force) return;
+            cancelCountingInternal();
+        }
+        if (webView == null || !isWwwTikTok()) {
+            likesCountState.setError("Halaman TikTok belum terbuka.", false);
+            repostsCountState.setError("Halaman TikTok belum terbuka.", false);
+            updateCountUi();
+            return;
+        }
+
+        handler.removeCallbacks(autoCountRunnable);
+        handler.removeCallbacks(countWatchdog);
+        countToken = "count-" + System.currentTimeMillis() + "-" + Integer.toHexString(random.nextInt(0xFFFFFF));
+        counting = true;
+        lastCountEventAt = SystemClock.uptimeMillis();
+        likesCountState.startLoading();
+        repostsCountState.startLoading();
+        updateCountUi();
+
+        final String token = countToken;
+        String optsJson = buildJsOpts();
+        String startExpr = "(function(){try{return JSON.stringify(window.__TTCleaner.startCount('" + token + "', " + optsJson + "));}catch(e){return JSON.stringify({ok:false,error:String(e)});}})();";
+        webView.evaluateJavascript(jsLibrary + "\n;" + startExpr, new ValueCallback<String>() {
+            @Override
+            public void onReceiveValue(String value) {
+                if (destroyed || !counting || !token.equals(countToken)) return;
+                String decoded = decodeJsString(value);
+                if (decoded == null) {
+                    failCountStart("Gagal memulai deteksi jumlah di halaman TikTok.");
+                    return;
+                }
+                try {
+                    JSONObject o = new JSONObject(decoded);
+                    if (!o.optBoolean("ok", false)) {
+                        failCountStart(o.optString("error", "Gagal memulai deteksi jumlah."));
+                        return;
+                    }
+                } catch (Exception e) {
+                    failCountStart("Respons skrip deteksi tidak valid.");
+                    return;
+                }
+                lastCountEventAt = SystemClock.uptimeMillis();
+                handler.removeCallbacks(countWatchdog);
+                handler.postDelayed(countWatchdog, 5000);
+            }
+        });
+    }
+
+    private void markRunModeCountUnknown() {
+        if ("likes".equals(runMode)) likesCountState.reset();
+        else if ("reposts".equals(runMode)) repostsCountState.reset();
+    }
+
+    private void updateCountUi() {
+        if (likesCount == null || repostsCount == null || countSummary == null || btnRefreshCounts == null) return;
+        likesCount.setText(countLabel("Suka", likesCountState));
+        repostsCount.setText(countLabel("Repost", repostsCountState));
+        countSummary.setText(buildCountSummary());
+        boolean enabled = loggedIn && !counting && !running;
+        btnRefreshCounts.setEnabled(enabled);
+        btnRefreshCounts.setAlpha(enabled ? 1f : 0.55f);
+        btnRefreshCounts.setText(counting ? "Menghitung..." : "Deteksi Ulang");
+    }
+
+    private String countLabel(String label, ModeCount st) {
+        if (st.loading) {
+            if (st.count > 0) return label + ": " + formatCount(st.count) + " (menghitung...)";
+            return label + ": menghitung...";
+        }
+        if (st.known) {
+            return label + ": " + formatCount(st.count) + (st.truncated ? "+" : "");
+        }
+        if (st.error != null && !st.error.isEmpty()) return label + ": gagal dihitung";
+        return label + ": belum dihitung";
+    }
+
+    private String summaryPart(String label, ModeCount st) {
+        if (st.loading) {
+            if (st.count > 0) return label + " " + formatCount(st.count) + " (menghitung...)";
+            return label + " menghitung...";
+        }
+        if (st.known) return label + " " + formatCount(st.count) + (st.truncated ? "+" : "");
+        if (st.error != null && !st.error.isEmpty()) return label + " gagal dihitung";
+        return label + " belum dihitung";
+    }
+
+    private String buildCountSummary() {
+        boolean anyKnown = likesCountState.known || repostsCountState.known;
+        boolean anyLoading = likesCountState.loading || repostsCountState.loading;
+        boolean anyError = !likesCountState.error.isEmpty() || !repostsCountState.error.isEmpty();
+        if (counting) {
+            if (!anyKnown && !anyLoading && !anyError) return "Menghitung jumlah Suka & Repost...";
+            return summaryPart("Suka", likesCountState) + " • " + summaryPart("Repost", repostsCountState);
+        }
+        if (!anyKnown && !anyLoading && !anyError) return "Jumlah terdeteksi: belum dihitung";
+        String body = summaryPart("Suka", likesCountState) + " • " + summaryPart("Repost", repostsCountState);
+        if (anyKnown && !anyError && !anyLoading) return "Terdeteksi: " + body;
+        boolean anySafety = (!likesCountState.error.isEmpty() && likesCountState.safety)
+                || (!repostsCountState.error.isEmpty() && repostsCountState.safety);
+        if (anyError && !anyKnown && anySafety) return body + " — deteksi dihentikan TikTok, tekan Deteksi Ulang";
+        if (anyError) return body + " — tekan Deteksi Ulang";
+        return body;
+    }
+
+    private String formatCount(int n) {
+        return String.format(Locale.US, "%,d", Math.max(0, n)).replace(',', '.');
+    }
+
+    private String buildJsOpts() {
+        String csrf = currentCsrf();
+        return "{\"csrfToken\":" + JSONObject.quote(csrf == null ? "" : csrf) + "}";
+    }
+
+    private String currentCsrf() {
+        String ck = readCsrfFromCookies();
+        if (ck != null && !ck.isEmpty()) accountCsrf = ck;
+        return accountCsrf == null ? "" : accountCsrf;
+    }
+
+    private String readCsrfFromCookies() {
+        try {
+            String cookies = CookieManager.getInstance().getCookie("https://www.tiktok.com");
+            if (cookies == null || cookies.isEmpty()) return "";
+            String[] parts = cookies.split(";");
+            for (String part : parts) {
+                String p = part.trim();
+                int eq = p.indexOf('=');
+                if (eq <= 0) continue;
+                if ("tt_csrf_token".equals(p.substring(0, eq).trim())) {
+                    String val = p.substring(eq + 1).trim();
+                    try {
+                        val = Uri.decode(val);
+                    } catch (Exception ignored) {}
+                    return val;
+                }
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "Gagal membaca cookie csrf", e);
+        }
+        return "";
+    }
+
+    private void refreshHomeNow() {
+        sessionRefreshDone = true;
+        cancelCountingInternal();
+        handler.removeCallbacks(autoCountRunnable);
+        likesCountState.reset();
+        repostsCountState.reset();
+        updateCountUi();
+        if (destroyed || webView == null) return;
+        sessionDot.setTextColor(getColor(R.color.amber));
+        loginStatus.setText("Menyegarkan sesi TikTok...");
+        webView.loadUrl(HOME_URL);
     }
 
     private String decodeJsString(String raw) {

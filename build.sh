@@ -1,6 +1,6 @@
 #!/data/user/0/ai.antigem/files/usr/bin/bash
 # Build APK TT Cleaner tanpa Gradle/Android Studio.
-# Script ini DISIAPKAN untuk dipakai nanti; tidak dijalankan otomatis.
+# Menghasilkan TTCleaner.apk yang sudah di-sign di folder project.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -38,8 +38,8 @@ aapt2 link \
   --java "$OUT/gen" \
   --min-sdk-version 24 \
   --target-sdk-version 34 \
-  --version-code 1 \
-  --version-name 1.0 \
+  --version-code 2 \
+  --version-name 1.1 \
   --auto-add-overlay
 
 # 3) Kompilasi Java -> class
